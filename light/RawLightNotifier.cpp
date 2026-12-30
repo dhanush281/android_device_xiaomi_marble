@@ -10,14 +10,16 @@
 
 #include <android-base/logging.h>
 #include <android-base/unique_fd.h>
-#include <display/drm/mi_disp.h>
+#include <cerrno>
+#include <fcntl.h>
 #include <poll.h>
-#include <sys/ioctl.h>
 
 #include "SensorNotifierUtils.h"
 #include "SscCalApi.h"
 
-static const std::string kDispFeatureDevice = "/dev/mi_display/disp_feature";
+static constexpr char kPanelPowerState[] =
+        "/sys/devices/platform/soc/soc:qcom,dsi-display-primary/panel_power_state";
+static constexpr int kPanelOn = 0;  // SDE_MODE_DPMS_ON
 
 // sensor: xiaomi.sensor.ambientlight.raw
 static const uint32_t kSensorTypeAmbientlightRaw = 33171111;
@@ -30,8 +32,8 @@ namespace {
 
 class RawLightSensorCallback : public IEventQueueCallback {
   public:
-    Return<void> onEvent(const Event& e) {
-        _oem_msg msg;
+    Return<void> onEvent(const Event& e) override {
+        _oem_msg msg{};
         msg.notifyType = REPORT_VALUE;
         msg.value = e.u.vec4.y;
         msg.notifyTypeFloat = msg.notifyType;
@@ -48,8 +50,10 @@ class RawLightSensorCallback : public IEventQueueCallback {
 }  // namespace
 
 RawLightNotifier::RawLightNotifier(sp<ISensorManager> manager) : SensorNotifier(manager) {
-    initializeSensorQueue("xiaomi.sensor.ambientlight.factory", false,
-                          new RawLightSensorCallback());
+    if (initializeSensorQueue("xiaomi.sensor.ambientlight.factory", false,
+                              new RawLightSensorCallback()) != Result::OK) {
+        mQueue = nullptr;
+    }
 }
 
 RawLightNotifier::~RawLightNotifier() {
@@ -57,66 +61,63 @@ RawLightNotifier::~RawLightNotifier() {
 }
 
 void RawLightNotifier::notify() {
-    Result res;
-
-    android::base::unique_fd disp_fd_ =
-            android::base::unique_fd(open(kDispFeatureDevice.c_str(), O_RDWR));
-    if (disp_fd_.get() == -1) {
-        LOG(ERROR) << "failed to open " << kDispFeatureDevice;
+    if (mQueue == nullptr) {
+        LOG(ERROR) << "failed to initialize raw light sensor queue";
+        return;
     }
 
-    // Enable the sensor initially
-    res = mQueue->enableSensor(mSensorHandle, 20000 /* sample period */, 0 /* latency */);
-    if (res != Result::OK) {
-        LOG(ERROR) << "failed to enable sensor";
+    android::base::unique_fd fd(open(kPanelPowerState, O_RDONLY | O_CLOEXEC));
+    if (fd.get() < 0) {
+        PLOG(ERROR) << "failed to open " << kPanelPowerState;
+        return;
     }
 
-    // Register for power events
-    disp_event_req req;
-    req.base.flag = 0;
-    req.base.disp_id = MI_DISP_PRIMARY;
-    req.type = MI_DISP_EVENT_POWER;
-    ioctl(disp_fd_.get(), MI_DISP_IOCTL_REGISTER_EVENT, &req);
-
-    struct pollfd dispEventPoll = {
-            .fd = disp_fd_.get(),
-            .events = POLLIN,
+    auto setEnabled = [this](bool enable) {
+        auto status = enable ? mQueue->enableSensor(mSensorHandle, 20000 /* sample period */, 0)
+                             : mQueue->disableSensor(mSensorHandle);
+        if (!status.isOk() || static_cast<Result>(status) != Result::OK) {
+            LOG(ERROR) << "failed to " << (enable ? "enable" : "disable") << " raw light sensor";
+            return false;
+        }
+        return true;
     };
 
+    // Read the initial state before waiting for sysfs notifications.
+    pollfd panel{fd.get(), POLLPRI, 0};
+    bool enabled = false;
+    bool refresh = true;
     while (mActive) {
-        int rc = poll(&dispEventPoll, 1, -1);
+        if (refresh) {
+            int power;
+            if (!readInt(fd.get(), &power)) {
+                break;
+            }
+
+            const bool shouldEnable = power == kPanelOn;
+            if (shouldEnable != enabled && setEnabled(shouldEnable)) {
+                enabled = shouldEnable;
+            }
+            // Retry a failed queue operation on timeout, rechecking the panel first.
+            refresh = shouldEnable != enabled;
+        }
+
+        // Bound the wait so deactivate() can join the worker even with the panel off.
+        int rc = poll(&panel, 1, 500);
         if (rc < 0) {
-            LOG(ERROR) << "failed to poll " << kDispFeatureDevice << ", err: " << rc;
-            continue;
+            if (errno == EINTR) continue;
+            PLOG(ERROR) << "failed to poll " << kPanelPowerState;
+            break;
         }
-
-        std::shared_ptr<disp_event_resp> response = parseDispEvent(disp_fd_.get());
-        if (response == nullptr) {
-            continue;
+        if (rc == 0) continue;
+        if (panel.revents & (POLLHUP | POLLNVAL)) {
+            LOG(ERROR) << "lost " << kPanelPowerState;
+            break;
         }
+        refresh = true;
+    }
 
-        if (response->base.type != MI_DISP_EVENT_POWER) {
-            LOG(ERROR) << "unexpected display event: " << response->base.type;
-            continue;
-        }
-
-        int value = response->data[0];
-        LOG(VERBOSE) << "received data: " << std::bitset<8>(value);
-
-        switch (response->data[0]) {
-            case MI_DISP_POWER_ON:
-                res = mQueue->enableSensor(mSensorHandle, 20000 /* sample period */,
-                                           0 /* latency */);
-                if (res != Result::OK) {
-                    LOG(ERROR) << "failed to enable sensor";
-                }
-                break;
-            default:
-                res = mQueue->disableSensor(mSensorHandle);
-                if (res != Result::OK) {
-                    LOG(ERROR) << "failed to disable sensor";
-                }
-                break;
-        }
+    // On normal shutdown the base class disables the sensor after joining us.
+    if (mActive && enabled) {
+        setEnabled(false);
     }
 }
