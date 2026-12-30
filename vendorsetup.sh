@@ -86,6 +86,13 @@ $caf/data-ipa-cfg-mgr $me/android_vendor_qcom_opensource_data-ipa-cfg-mgr $cafbr
 $caf/dataipa $me/android_vendor_qcom_opensource_dataipa $cafbr
 LIST
 
+    # Signing keys: only cloned when missing, existing keys are never replaced
+    if [ ! -e "$top/vendor/lunaris-priv/keys" ]; then
+        echo "marble: cloning vendor_lunaris-priv_keys"
+        git clone https://github.com/Lunaris-AOSP/vendor_lunaris-priv_keys \
+            "$top/vendor/lunaris-priv/keys" || failed=1
+    fi
+
     # Firmware images are stored in Git LFS
     if [ -d "$top/vendor/xiaomi/marble/radio" ]; then
         if git lfs version >/dev/null 2>&1; then
